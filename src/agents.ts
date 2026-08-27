@@ -664,7 +664,7 @@ export function getAgentConfig(name: AgentName): AgentConfig {
 
 export function buildAgentCommand(name: AgentName, options: BuildOptions, env: Env = process.env): BuiltCommand {
   validateProfileAgent(name, options.profile);
-  return getAgentHarness(name).buildCommand(options, env);
+  return withExtraArgs(getAgentHarness(name).buildCommand(options, env), options.extraArgs);
 }
 
 export function buildInteractiveAgentCommand(
@@ -673,7 +673,14 @@ export function buildInteractiveAgentCommand(
   env: Env = process.env,
 ): BuiltCommand {
   validateProfileAgent(name, options.profile);
-  return getAgentHarness(name).buildInteractiveCommand(options, env);
+  return withExtraArgs(getAgentHarness(name).buildInteractiveCommand(options, env), options.extraArgs);
+}
+
+// Backend-native flags Headless does not model, appended after everything it
+// builds. Agents whose parser accepts options after the prompt positional
+// (claude, codex, cursor, gemini) take these; the caller owns the risk.
+function withExtraArgs(command: BuiltCommand, extraArgs: string[] | undefined): BuiltCommand {
+  return extraArgs?.length ? { ...command, args: [...command.args, ...extraArgs] } : command;
 }
 
 function validateProfileAgent(name: AgentName, profile: string | undefined): void {

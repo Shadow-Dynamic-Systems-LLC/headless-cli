@@ -94,6 +94,7 @@ import {
   acquireLaunchLock,
   isDockerSessionLockSignalListener,
 } from "./launch-lock.js";
+import { parseMuxId, resolveMux, type Mux, type MuxId, type MuxSessionRow } from "./mux.js";
 import { forceKillWindowsProcessTree } from "./process-tree.js";
 import { compactOversizedTraceLine } from "./relevant-trace.js";
 import { handleRunCommand as handleRunCommandImpl } from "./run-commands.js";
@@ -168,6 +169,7 @@ interface ParsedArgs {
   coordination?: CoordinationMode;
   runId?: string;
   nodeId?: string;
+  agentArgs: string[];
   dependsOn: string[];
   teamSpecs: string[];
   prompt?: string;
@@ -210,6 +212,7 @@ interface ParsedArgs {
   check: boolean;
   list: boolean;
   tmux: boolean;
+  mux?: MuxId;
   help: boolean;
   version: boolean;
 }
@@ -314,7 +317,10 @@ function usage(): string {
     "  --sdk-format <fmt>   Versioned SDK output: json or ndjson.",
     "  --debug              Stream raw trace and print extracted final message.",
     "  --usage              Append normalized token and API-equivalent cost JSON.",
+    "  --agent-arg <arg>    Pass a raw backend flag through to the agent. Repeatable.",
     "  --tmux               Launch an interactive agent in a tmux session.",
+    "  --boo                Launch an interactive agent in a boo session instead of tmux.",
+    "  --mux <name>         Multiplexer for interactive sessions: tmux or boo. Defaults to $HEADLESS_MUX, else tmux.",
     "  --wait               With --tmux, wait for native transcript completion and print the final message.",
     "  --delete             With --tmux --wait, kill the tmux session after completion.",
     "  --name <name>        Use a managed tmux session name with --tmux.",
@@ -359,6 +365,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     rename: false,
     runCommandAsync: false,
     cronForce: false,
+    agentArgs: [],
     dependsOn: [],
     teamSpecs: [],
     docker: false,
@@ -567,9 +574,25 @@ function parseArgs(argv: string[]): ParsedArgs {
       case "--delete":
         parsed.delete = true;
         break;
+      case "--agent-arg":
+        parsed.agentArgs.push(takeValue(args, arg));
+        break;
       case "--tmux":
         parsed.tmux = true;
         break;
+      case "--boo":
+        parsed.tmux = true;
+        parsed.mux = "boo";
+        break;
+      case "--mux": {
+        const value = takeValue(args, arg);
+        const muxId = parseMuxId(value);
+        if (!muxId) {
+          throw new CliError(`unsupported multiplexer: ${value}; use tmux or boo`);
+        }
+        parsed.mux = muxId;
+        break;
+      }
       case "--all":
         parsed.attachAll = true;
         break;
@@ -1487,6 +1510,7 @@ function applySessionPlan(commandOptions: {
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
   timeoutSeconds?: number;
+  extraArgs?: string[];
 }, plan: SessionPlan | undefined): typeof commandOptions & {
   sessionAlias?: string;
   sessionId?: string;
@@ -2104,18 +2128,16 @@ function buildTmuxCommands(
   cwd: string | undefined,
   env: Env,
   customName: string | undefined,
+  mux: Mux,
   options: { pastePrompt?: boolean } = {},
 ): TmuxCommands {
   const sessionName = buildHeadlessTmuxSessionName(agent, customName ?? String(process.pid));
   const startDir = cwd ?? process.cwd();
   const pastePrompt = options.pastePrompt ?? true;
-  const promptInput = tmuxPromptInput(agent, sessionName, prompt, env, pastePrompt);
+  const promptInput = tmuxPromptInput(agent, sessionName, prompt, env, pastePrompt, mux);
   return {
     sessionName,
-    newSession: {
-      command: "tmux",
-      args: ["new-session", "-d", "-s", sessionName, "-c", startDir, quoteCommand(command)],
-    },
+    newSession: mux.newSession(sessionName, startDir, command),
     postLaunch: promptInput,
   };
 }
@@ -2126,6 +2148,7 @@ function tmuxPromptInput(
   prompt: string,
   env: Env,
   pastePrompt: boolean,
+  mux: Mux,
 ): TmuxPostLaunchCommand[] {
   if (!pastePrompt || (agent !== "opencode" && agent !== "antigravity")) return [];
 
@@ -2139,22 +2162,11 @@ function tmuxPromptInput(
   const promptBuffer = `${sessionName}-prompt`;
 
   return [
-    {
-      command: { command: "tmux", args: ["send-keys", "-t", sessionName, "Space", "BSpace"] },
-      delayMs: wakeDelayMs,
-    },
-    {
-      command: { command: "tmux", args: ["set-buffer", "-b", promptBuffer, prompt] },
-      delayMs: pasteDelayMs,
-    },
-    {
-      command: { command: "tmux", args: ["paste-buffer", "-d", "-b", promptBuffer, "-t", sessionName] },
-      delayMs: 0,
-    },
-    {
-      command: { command: "tmux", args: ["send-keys", "-t", sessionName, "Enter"] },
-      delayMs: submitDelayMs,
-    },
+    { command: mux.wake(sessionName), delayMs: wakeDelayMs },
+    ...mux
+      .pasteText(sessionName, prompt, promptBuffer)
+      .map((command, index) => ({ command, delayMs: index === 0 ? pasteDelayMs : 0 })),
+    { command: mux.submit(sessionName), delayMs: submitDelayMs },
   ];
 }
 
@@ -2257,23 +2269,9 @@ function inferHeadlessTmuxSessionState(
   return Date.now() - lastActivitySeconds * 1000 <= waitingAfterMs ? "running" : "waiting";
 }
 
-function parseHeadlessTmuxSessionLine(
-  line: string,
-): ParsedHeadlessTmuxSessionDetails | undefined {
-  const [name, createdRaw, activityRaw, paneDead = "0", workDirRaw = ""] = line.split("\t");
-  const session = parseHeadlessTmuxSession(name?.trim() ?? "");
-  const createdSeconds = parseEpochSeconds(createdRaw ?? "");
-  const activitySeconds = parseEpochSeconds(activityRaw ?? "");
-  if (!session || createdSeconds === undefined || activitySeconds === undefined) {
-    return undefined;
-  }
-  return {
-    ...session,
-    paneDead: paneDead.trim(),
-    createdSeconds,
-    activitySeconds,
-    workDir: workDirRaw.trim() || undefined,
-  };
+function parseHeadlessTmuxSessionRow(row: MuxSessionRow): ParsedHeadlessTmuxSessionDetails | undefined {
+  const session = parseHeadlessTmuxSession(row.name);
+  return session ? { ...session, ...row } : undefined;
 }
 
 function headlessTmuxSessionDetails(
@@ -2368,7 +2366,7 @@ function renderTable(headers: string[], rows: string[][]): string {
   return [renderRow(headers), ...rows.map(renderRow)].join("\n").concat("\n");
 }
 
-function renderHeadlessTmuxSessions(sessions: HeadlessTmuxSessionDetails[]): string {
+function renderHeadlessTmuxSessions(sessions: HeadlessTmuxSessionDetails[], mux: Mux): string {
   if (sessions.length === 0) {
     return "No active headless tmux sessions\n";
   }
@@ -2380,65 +2378,34 @@ function renderHeadlessTmuxSessions(sessions: HeadlessTmuxSessionDetails[]): str
       session.state,
       session.createdAt,
       session.lastActivityAt,
-      quoteCommand(buildTmuxAttachCommand(session.name).command),
+      quoteCommand(buildTmuxAttachCommand(session.name, mux).command),
     ]),
   );
 }
 
-function buildTmuxSendCommands(sessionName: string, prompt: string): TmuxSendCommands {
-  const promptBuffer = `${sessionName}-send`;
+function buildTmuxSendCommands(sessionName: string, prompt: string, mux: Mux): TmuxSendCommands {
   return {
     sessionName,
-    commands: [
-      { command: "tmux", args: ["set-buffer", "-b", promptBuffer, prompt] },
-      { command: "tmux", args: ["paste-buffer", "-d", "-b", promptBuffer, "-t", sessionName] },
-      { command: "tmux", args: ["send-keys", "-t", sessionName, "Enter"] },
-    ],
+    commands: [...mux.pasteText(sessionName, prompt, `${sessionName}-send`), mux.submit(sessionName)],
   };
 }
 
-function buildTmuxRenameCommand(session: HeadlessTmuxSession, targetName: string): TmuxRenameCommand {
+function buildTmuxRenameCommand(session: HeadlessTmuxSession, targetName: string, mux: Mux): TmuxRenameCommand {
   const targetSessionName = buildHeadlessTmuxSessionName(session.agent, targetName);
   return {
     sourceName: session.name,
     targetName: targetSessionName,
-    command: { command: "tmux", args: ["rename-session", "-t", session.name, targetSessionName] },
+    command: mux.rename(session.name, targetSessionName),
   };
 }
 
-function buildTmuxAttachCommand(sessionName: string): TmuxAttachCommand {
-  return {
-    sessionName,
-    command: { command: "env", args: ["-u", "TMUX", "tmux", "attach-session", "-t", sessionName] },
-  };
+function buildTmuxAttachCommand(sessionName: string, mux: Mux): TmuxAttachCommand {
+  return { sessionName, command: mux.attach(sessionName) };
 }
 
-function buildTmuxAttachAllCommands(sessions: HeadlessTmuxSessionDetails[]): TmuxAttachAllCommands {
+function buildTmuxAttachAllCommands(sessions: HeadlessTmuxSessionDetails[], mux: Mux): TmuxAttachAllCommands {
   const sessionNames = sessions.map((session) => session.name);
-  if (sessionNames.length === 0) {
-    return { sessionNames, commands: [] };
-  }
-  if (sessionNames.length === 1) {
-    return { sessionNames, commands: [buildTmuxAttachCommand(sessionNames[0] as string).command] };
-  }
-
-  const aggregatorName = `headless-attach-${process.pid}`;
-  const attachShellCommand = (sessionName: string) =>
-    quoteCommand({ command: "env", args: ["-u", "TMUX", "tmux", "attach-session", "-t", sessionName] });
-  const [firstSession, ...remainingSessions] = sessionNames as [string, ...string[]];
-  return {
-    sessionNames,
-    commands: [
-      { command: "tmux", args: ["new-session", "-d", "-s", aggregatorName, attachShellCommand(firstSession)] },
-      ...remainingSessions.map((sessionName) => ({
-        command: "tmux",
-        args: ["split-window", "-t", aggregatorName, attachShellCommand(sessionName)],
-      })),
-      { command: "tmux", args: ["select-layout", "-t", aggregatorName, "tiled"] },
-      { command: "tmux", args: ["set-hook", "-t", aggregatorName, "client-detached", `kill-session -t ${aggregatorName}`] },
-      buildTmuxAttachCommand(aggregatorName).command,
-    ],
-  };
+  return { sessionNames, commands: mux.attachAll(sessionNames) };
 }
 
 function validateHeadlessTmuxSessionName(sessionName: string | undefined): string {
@@ -2469,40 +2436,33 @@ async function listHeadlessTmuxSessions(
   agent: AgentName | undefined,
   env: Env,
   configuredWaitingAfterMs: number | undefined,
+  mux: Mux,
 ): Promise<string> {
-  return renderHeadlessTmuxSessions(await listHeadlessTmuxSessionDetails(agent, env, configuredWaitingAfterMs));
+  return renderHeadlessTmuxSessions(await listHeadlessTmuxSessionDetails(agent, env, mux, configuredWaitingAfterMs), mux);
 }
 
 async function listHeadlessTmuxSessionDetails(
   agent: AgentName | undefined,
   env: Env,
+  mux: Mux,
   configuredWaitingAfterMs?: number,
 ): Promise<HeadlessTmuxSessionDetails[]> {
-  const result = await captureSimpleCommand(
-    {
-      command: "tmux",
-      args: ["list-sessions", "-F", "#{session_name}\t#{session_created}\t#{window_activity}\t#{pane_dead}\t#{pane_current_path}"],
-    },
-    undefined,
-    env,
-  );
+  const result = await captureSimpleCommand(mux.list(), undefined, env);
 
   if (result.code !== 0) {
-    if (result.stderr.includes("no server running")) {
+    if (mux.isEmptyListError(result.stderr)) {
       return [];
     }
     throw new CliError(
-      result.stderr.trim() || "could not list tmux sessions",
-      "could not list tmux sessions",
+      result.stderr.trim() || `could not list ${mux.id} sessions`,
+      `could not list ${mux.id} sessions`,
     );
   }
 
   const waitingAfterMs = parseWaitingAfterMs(env, configuredWaitingAfterMs);
-  const sessions = result.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map(parseHeadlessTmuxSessionLine)
+  const sessions = mux
+    .parseList(result.stdout, env)
+    .map(parseHeadlessTmuxSessionRow)
     .filter((session): session is ParsedHeadlessTmuxSessionDetails => Boolean(session));
   const nativeActivities = assignTmuxNativeActivities(sessions, env);
   return sessions
@@ -2511,7 +2471,11 @@ async function listHeadlessTmuxSessionDetails(
     .filter((session) => agent === undefined || session.agent === agent);
 }
 
-async function headlessTmuxSessionExists(sessionName: string, env: Env): Promise<boolean> {
+async function headlessTmuxSessionExists(sessionName: string, env: Env, mux: Mux): Promise<boolean> {
+  if (mux.id !== "tmux") {
+    // boo has no has-session probe; the listing is the only membership check.
+    return (await listHeadlessTmuxSessionDetails(undefined, env, mux)).some((session) => session.name === sessionName);
+  }
   const result = await captureSimpleCommand({ command: "tmux", args: ["has-session", "-t", sessionName] }, undefined, env);
   return result.code === 0;
 }
@@ -2813,6 +2777,7 @@ async function waitForTmuxFinalMessage(
   env: Env,
   snapshot: TmuxWaitSnapshot,
   timeoutSeconds: number | undefined,
+  mux: Mux,
 ): Promise<string> {
   const intervalMs = parseDelayMs(env.HEADLESS_TMUX_WAIT_INTERVAL_MS, 1000);
   const deadline = timeoutSeconds === undefined ? undefined : Date.now() + timeoutSeconds * 1000;
@@ -2822,7 +2787,7 @@ async function waitForTmuxFinalMessage(
     if (deadline !== undefined && Date.now() >= deadline) {
       throw new CliError(`tmux wait timed out after ${timeoutSeconds}s`);
     }
-    if (!(await headlessTmuxSessionExists(sessionName, env))) {
+    if (!(await headlessTmuxSessionExists(sessionName, env, mux))) {
       const finalMessage = readTmuxFinalMessage(agent, workDir, env, snapshot);
       if (finalMessage) return finalMessage;
       throw new CliError(`tmux session ended before final message: ${sessionName}`);
@@ -2973,6 +2938,7 @@ async function claimNewTranscriptPath(
   env: Env,
   snapshot: TmuxWaitSnapshot,
   timeoutSeconds: number | undefined,
+  mux: Mux,
 ): Promise<string | undefined> {
   const intervalMs = parseDelayMs(env.HEADLESS_TMUX_WAIT_INTERVAL_MS, 1000);
   const deadline = timeoutSeconds === undefined ? undefined : Date.now() + timeoutSeconds * 1000;
@@ -2984,19 +2950,24 @@ async function claimNewTranscriptPath(
     if (deadline !== undefined && Date.now() >= deadline) {
       throw new CliError(`tmux wait timed out after ${timeoutSeconds}s`);
     }
-    if (!(await headlessTmuxSessionExists(sessionName, env))) {
+    if (!(await headlessTmuxSessionExists(sessionName, env, mux))) {
       return undefined;
     }
     await waitForDelay(intervalMs);
   }
 }
 
-async function deleteTmuxSession(sessionName: string, env: Env, stderr: (text: string) => void): Promise<number> {
-  const result = await captureSimpleCommand({ command: "tmux", args: ["kill-session", "-t", sessionName] }, undefined, env);
+async function deleteTmuxSession(
+  sessionName: string,
+  env: Env,
+  stderr: (text: string) => void,
+  mux: Mux,
+): Promise<number> {
+  const result = await captureSimpleCommand(mux.kill(sessionName), undefined, env);
   if (result.code === 0) {
     return 0;
   }
-  if (result.stderr.includes("no server running") || result.stderr.includes("can't find session")) {
+  if (mux.isMissingSessionError(result.stderr)) {
     return 0;
   }
   if (result.stderr) {
@@ -3352,6 +3323,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       throw new CliError("--print-command cannot be used with --sdk-format");
     }
     activeSdkCommand = sdkCommandFor(parsed);
+    const mux = resolveMux(env, parsed.mux);
     if (parsed.acpAgent) env.HEADLESS_ACP_AGENT = parsed.acpAgent;
     if (parsed.acpCommand) env.HEADLESS_ACP_COMMAND = parsed.acpCommand;
     if (parsed.acpRegistryFile) env.HEADLESS_ACP_REGISTRY_FILE = parsed.acpRegistryFile;
@@ -3477,7 +3449,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
             executeNode: (node: RunNode, prompt: string) =>
               executeStoredNode(node, prompt, env, stderr, stdout, "capture"),
             sendTmux: async (sessionName: string, prompt: string, printCommand: boolean) => {
-              const tmuxCommands = buildTmuxSendCommands(sessionName, prompt);
+              const tmuxCommands = buildTmuxSendCommands(sessionName, prompt, mux);
               if (printCommand) {
                 for (const command of tmuxCommands.commands) {
                   stdout(`${quoteCommand(command)}\n`);
@@ -3641,7 +3613,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       }
 
       if (parsed.attachAll) {
-        const tmuxCommands = buildTmuxAttachAllCommands(await listHeadlessTmuxSessionDetails(undefined, env));
+        const tmuxCommands = buildTmuxAttachAllCommands(await listHeadlessTmuxSessionDetails(undefined, env, mux), mux);
         if (tmuxCommands.commands.length === 0) {
           throw new CliError("No active headless tmux sessions");
         }
@@ -3656,8 +3628,8 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
 
       const targetSessionName = parsed.attachSession
         ? validateHeadlessTmuxSessionName(parsed.attachSession)
-        : resolveDefaultAttachSessionName(await listHeadlessTmuxSessionDetails(undefined, env));
-      const tmuxCommand = buildTmuxAttachCommand(targetSessionName);
+        : resolveDefaultAttachSessionName(await listHeadlessTmuxSessionDetails(undefined, env, mux));
+      const tmuxCommand = buildTmuxAttachCommand(targetSessionName, mux);
       if (parsed.printCommand) {
         stdout(`${quoteCommand(tmuxCommand.command)}\n`);
         return 0;
@@ -3709,7 +3681,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       if (!parsed.renameName) {
         throw new CliError("missing new tmux session name");
       }
-      const tmuxCommand = buildTmuxRenameCommand(session, parsed.renameName);
+      const tmuxCommand = buildTmuxRenameCommand(session, parsed.renameName, mux);
 
       if (parsed.printCommand) {
         stdout(`${quoteCommand(tmuxCommand.command)}\n`);
@@ -3762,7 +3734,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
 
       const sessionName = validateHeadlessTmuxSessionName(parsed.sendSession);
       const prompt = await resolvePrompt(parsed, deps, { forceText: true, requireAgent: false });
-      const tmuxCommands = buildTmuxSendCommands(sessionName, prompt.prompt);
+      const tmuxCommands = buildTmuxSendCommands(sessionName, prompt.prompt, mux);
 
       if (parsed.printCommand) {
         for (const command of tmuxCommands.commands) {
@@ -3827,11 +3799,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         const sessions = await listHeadlessTmuxSessionDetails(
           parsed.agent,
           env,
+          mux,
           config.general.listWaitingAfterMs,
         );
         stdout(renderSdkResult("sessions.list", { sessions }));
       } else {
-        stdout(await listHeadlessTmuxSessions(parsed.agent, env, config.general.listWaitingAfterMs));
+        stdout(await listHeadlessTmuxSessions(parsed.agent, env, config.general.listWaitingAfterMs, mux));
       }
       return 0;
     }
@@ -3973,7 +3946,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       validateDockerWorkDir(cwd ?? process.cwd());
     }
     const existingTmuxSession = parsed.tmux && parsed.sessionAlias
-      ? await headlessTmuxSessionExists(buildHeadlessTmuxSessionName(parsed.agent, parsed.sessionAlias), env)
+      ? await headlessTmuxSessionExists(buildHeadlessTmuxSessionName(parsed.agent, parsed.sessionAlias), env, mux)
       : false;
     if (parsed.profile !== undefined && existingTmuxSession) {
       throw new CliError("--profile cannot be applied to an existing tmux session");
@@ -4066,7 +4039,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
           : undefined;
         const tmuxPrompt =
           existingStrategy?.kind === "marker" ? promptWithTmuxWaitMarker(composedPrompt, sessionName) : composedPrompt;
-        const tmuxCommands = buildTmuxSendCommands(sessionName, tmuxPrompt);
+        const tmuxCommands = buildTmuxSendCommands(sessionName, tmuxPrompt, mux);
         if (parsed.printCommand) {
           for (const command of tmuxCommands.commands) {
             stdout(`${quoteCommand(command)}\n`);
@@ -4111,11 +4084,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
               env,
               waitSnapshot,
               commandTimeoutSeconds,
+              mux,
             );
             if (parsed.runId && parsed.role && nodeId) {
               updateNodeStatus(env, parsed.runId, nodeId, "idle", finalMessage);
             }
-            const deleteCode = parsed.delete ? await deleteTmuxSession(tmuxCommands.sessionName, env, stderr) : 0;
+            const deleteCode = parsed.delete ? await deleteTmuxSession(tmuxCommands.sessionName, env, stderr, mux) : 0;
             stdout(`${finalMessage}\n`);
             return deleteCode;
           }
@@ -4138,6 +4112,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         allow,
         fast,
         reasoningEffort: configuredDefaults.reasoningEffort,
+        extraArgs: parsed.agentArgs,
         ...(waitPlan?.identity ?? {}),
       };
       const tmuxCommand =
@@ -4155,6 +4130,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         cwd,
         env,
         tmuxNamePart,
+        mux,
         { pastePrompt: !(parsed.agent === "opencode" && parsed.wait) },
       );
       if (parsed.printCommand) {
@@ -4192,6 +4168,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
             env,
             waitSnapshot,
             commandTimeoutSeconds,
+            mux,
           );
           if (claimed) {
             waitSnapshot.strategy = { kind: "claim", claimed };
@@ -4235,8 +4212,8 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         }
       }
       if (code === 0) {
-        const sessionLine = `tmux session: ${tmuxCommands.sessionName}\n`;
-        const attachLine = `attach: ${quoteCommand(buildTmuxAttachCommand(tmuxCommands.sessionName).command)}\n`;
+        const sessionLine = `${mux.id} session: ${tmuxCommands.sessionName}\n`;
+        const attachLine = `attach: ${quoteCommand(buildTmuxAttachCommand(tmuxCommands.sessionName, mux).command)}\n`;
         if (waitSnapshot) {
           stderr(sessionLine);
           stderr(attachLine);
@@ -4247,11 +4224,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
             env,
             waitSnapshot,
             commandTimeoutSeconds,
+            mux,
           );
           if (parsed.runId && parsed.role && nodeId) {
             updateNodeStatus(env, parsed.runId, nodeId, "idle", finalMessage);
           }
-          const deleteCode = parsed.delete ? await deleteTmuxSession(tmuxCommands.sessionName, env, stderr) : 0;
+          const deleteCode = parsed.delete ? await deleteTmuxSession(tmuxCommands.sessionName, env, stderr, mux) : 0;
           stdout(`${finalMessage}\n`);
           return deleteCode;
         }
@@ -4312,6 +4290,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         fast,
         reasoningEffort: configuredDefaults.reasoningEffort,
         timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
+        extraArgs: parsed.agentArgs,
       }, commandSessionPlan),
       env,
     ), parsed.runId, nodeId);

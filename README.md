@@ -112,11 +112,30 @@ headless codex --prompt "Fix the failing tests" --tmux
 headless codex --prompt "Fix the failing tests" --tmux --wait --delete
 headless attach --all
 
+# Use boo instead of tmux for the interactive session.
+headless claude --prompt "Fix the failing tests" --boo
+HEADLESS_MUX=boo headless claude --prompt "Fix the failing tests" --tmux
+
+# Pass a backend-native flag Headless does not model.
+headless claude --prompt "Review this repo" --agent-arg --mcp-config --agent-arg ./mcp.json
+
 # Validate local setup.
 headless --check
 ```
 
 When no agent is specified, Headless selects the first installed agent in this order: `codex`, `claude`, `pi`, `opencode`, `gemini`, `antigravity`, `cursor`. ACP-compatible agents are explicit-only: use `headless acp --acp-agent ...` or `headless acp --acp-command ...`.
+
+## Multiplexer Backends
+
+Interactive sessions run under tmux by default. `--boo` (or `--mux boo`, or `HEADLESS_MUX=boo`)
+runs them under [boo](https://github.com/coder/boo) instead: every session's output is parsed
+through libghostty's VT core, so a detached session keeps exact screen state and answers terminal
+queries with no client attached. `send`, `attach`, `rename`, `--list`, `--wait`, and `--delete`
+all work the same way; `attach --all` tiles boo sessions inside zellij, since boo has no splits.
+
+Two boo-backed differences: sessions do not report their working directory, so `--list` derives
+state from idle time rather than native transcripts, and `--print-command` prints `boo new ...`
+rather than `tmux new-session ...`.
 
 ## Native TUI Completion
 

@@ -26,6 +26,8 @@ export interface BuildOptions {
   // Only one is set per launch, matching the agent's wait-resolution tier.
   sessionTitle?: string; // opencode `--title`
   sessionDir?: string; // pi `--session-dir`
+  // Raw backend flags passed through unmodelled, appended after Headless's own.
+  extraArgs?: string[];
 }
 
 // How `--tmux --wait` identifies the native transcript for a given harness
